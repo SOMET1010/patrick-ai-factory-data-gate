@@ -1,0 +1,129 @@
+# CI Azure Pipelines — patrick-ai-factory-data-gate
+# Organisation DevOps-ANSUT / projet PASS-Patrick-Dev, pipeline `patrick-ai-factory-data-gate-quality`.
+# Rejoue les étapes du workflow GitHub `.github/workflows/ci.yml` (conservé tant que
+# ce pipeline n'est pas vérifié). Aucune ressource payante, aucune base réelle :
+# la base PostgreSQL est un conteneur jetable sur l'agent hébergé.
+
+trigger:
+  branches:
+    include:
+      - main
+      - claude/*
+
+pr:
+  branches:
+    include:
+      - main
+
+variables:
+  PYTHON_VERSION: "3.12"
+  PIP_CACHE_DIR: $(Pipeline.Workspace)/.pip
+
+stages:
+  - stage: quality
+    displayName: Qualité
+    jobs:
+      - job: lint_tests
+        displayName: Lint, format & tests
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: UsePythonVersion@0
+            displayName: Python $(PYTHON_VERSION)
+            inputs:
+              versionSpec: $(PYTHON_VERSION)
+
+          - script: |
+              python -m pip install --upgrade pip
+              pip install -e ".[dev]"
+            displayName: Installation (editable + dev)
+
+          - script: ruff check .
+            displayName: Ruff (lint)
+
+          - script: black --check .
+            displayName: Black (format)
+
+          - script: pytest --cov --cov-report=term-missing --cov-report=xml --junitxml=test-results.xml
+            displayName: Pytest + couverture
+
+          - task: PublishTestResults@2
+            displayName: Publier les résultats de tests
+            condition: succeededOrFailed()
+            inputs:
+              testResultsFormat: JUnit
+              testResultsFiles: test-results.xml
+
+          - task: PublishCodeCoverageResults@2
+            displayName: Publier la couverture
+            condition: succeededOrFailed()
+            inputs:
+              summaryFileLocation: coverage.xml
+
+      - job: integration
+        displayName: Bout en bout contre PostgreSQL 16
+        pool:
+          vmImage: ubuntu-latest
+        variables:
+          # Base CI éphémère (conteneur jetable) ; aucun identifiant de production.
+          DATAGATE_DSN: postgresql://datagate_ro:datagate_ro@localhost:5432/datagate_ci
+        steps:
+          - task: UsePythonVersion@0
+            displayName: Python $(PYTHON_VERSION)
+            inputs:
+              versionSpec: $(PYTHON_VERSION)
+
+          - script: |
+              docker run -d --name pg -p 5432:5432 \
+                -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=datagate_ci postgres:16
+              for i in $(seq 1 30); do
+                docker exec pg pg_isready -U postgres -d datagate_ci && exit 0
+                sleep 2
+              done
+              docker logs pg; exit 1
+            displayName: Démarrer PostgreSQL 16 (conteneur jetable)
+
+          - script: |
+              python -m pip install --upgrade pip
+              pip install -e "."
+            displayName: Installation du paquet
+
+          - script: |
+              docker exec -i pg psql -U postgres -d datagate_ci -v ON_ERROR_STOP=1 \
+                < .github/sql/ci-schema.sql
+            displayName: Schéma de test + rôle lecture seule
+
+          - script: datagate verify contracts/example-users.yaml -o artifacts/data-gate-result.json
+            displayName: Verify (un contrat, rôle lecture seule)
+
+          - script: |
+              set -e
+              mkdir -p ci-contracts
+              cp contracts/example-users.yaml ci-contracts/
+              datagate generate --schema public -o ci-contracts/generated.yaml
+              datagate verify ci-contracts -o artifacts/data-gate-directory.json
+            displayName: Generate puis verify d'un répertoire
+
+          - script: |
+              datagate diff ci-contracts/generated.yaml ci-contracts/generated.yaml \
+                --format json -o artifacts/data-gate-diff.json
+            displayName: Diff (rapport de compatibilité)
+
+          - script: |
+              set -e
+              datagate report artifacts/data-gate-directory.json --format html -o artifacts/report.html
+              datagate report artifacts/data-gate-directory.json --format md -o artifacts/report.md
+            displayName: Rapports HTML et Markdown
+
+          - script: |
+              set -e
+              datagate docs ci-contracts/generated.yaml --format md -o artifacts/schema.md
+              datagate docs ci-contracts/generated.yaml --format html -o artifacts/schema.html
+            displayName: Documentation de schéma
+
+          - task: PublishPipelineArtifact@1
+            displayName: Publier les rapports
+            condition: succeededOrFailed()
+            inputs:
+              targetPath: artifacts
+              artifact: data-gate-result
